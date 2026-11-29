@@ -56,6 +56,42 @@ Item {
   // full-resolution buffer, so older windows reconnect when the panel opens.
   property int warmWindows: 12
 
+  // Hyprland 0.56.2 crashes outright if a window is captured while it has no
+  // monitor (CScreenshareSession::init reads the monitor without checking it;
+  // fixed upstream after 0.56.2). That happens for a few seconds whenever the
+  // only enabled display is unplugged, and the focus change that comes with
+  // the unplug is exactly what makes this plugin take a still. So no capture
+  // is asked for while there is no monitor, or until the set has settled.
+  property bool monitorsSettled: true
+  readonly property bool canCapture: monitorsSettled && Hyprland.monitors.values.length > 0
+
+  function monitorsChanged() {
+    monitorsSettled = false
+    stillTimer.stop()
+    settleTimer.restart()
+  }
+
+  Timer {
+    id: settleTimer
+    interval: 8000
+    onTriggered: {
+      Hyprland.refreshMonitors()
+      settleConfirm.restart()
+    }
+  }
+
+  // One more beat for the refreshed monitor list to arrive before trusting it.
+  Timer {
+    id: settleConfirm
+    interval: 500
+    onTriggered: root.monitorsSettled = true
+  }
+
+  Connections {
+    target: Quickshell
+    function onScreensChanged() { root.monitorsChanged() }
+  }
+
   // Fullscreen windows left through the switcher, by address.
   property var parkedFullscreen: ({})
 
@@ -111,13 +147,15 @@ Item {
     target: Hyprland
     function onRawEvent(event) {
       var name = event.name
-      if (name === "activewindowv2") {
+      if (name.indexOf("monitorremoved") === 0 || name.indexOf("monitoradded") === 0) {
+        root.monitorsChanged()
+      } else if (name === "activewindowv2") {
         var key = root.normalize(String(event.data).split(",")[0])
         root.touch(key)
         // Photograph the window once it has settled on screen; that frame is
         // its preview whenever it can't be captured live.
         stillTimer.key = key
-        stillTimer.restart()
+        if (root.canCapture) stillTimer.restart()
       } else if (name === "closewindow") {
         var closed = root.normalize(String(event.data).split(",")[0])
         root.mru = root.mru.filter(function(k) { return k !== closed })
@@ -365,7 +403,7 @@ Item {
     interval: 500
     onTriggered: {
       var view = root.views[key]
-      if (view && root.phase === "closed") view.captureFrame()
+      if (view && root.phase === "closed" && root.canCapture) view.captureFrame()
     }
   }
 
@@ -402,7 +440,7 @@ Item {
         var v = root.views[key]
         tiles.push({ key: key, hasContent: v.hasContent, live: v.live, source: v.sourceSize.width + "x" + v.sourceSize.height })
       }
-      return JSON.stringify({ phase: root.phase, mru: root.mru, views: tiles })
+      return JSON.stringify({ phase: root.phase, canCapture: root.canCapture, monitors: Hyprland.monitors.values.length, mru: root.mru, views: tiles })
     }
   }
 
@@ -610,7 +648,7 @@ Item {
         // Bound for the window's whole life: opening the panel only resumes
         // streaming, and the last frame stays as the preview when no new ones
         // can come (another workspace, scrolled off).
-        captureSource: tile.toplevel && (root.active || tile.warm) ? tile.toplevel.wayland : null
+        captureSource: tile.toplevel && root.canCapture && (root.active || tile.warm) ? tile.toplevel.wayland : null
         live: root.active
         paintCursor: false
         constraintSize: Qt.size(thumbBox.width, thumbBox.height)
