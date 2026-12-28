@@ -94,6 +94,10 @@ Item {
 
   // Fullscreen windows left through the switcher, by address.
   property var parkedFullscreen: ({})
+  // Tracks whether Hyprland currently has our "alttab" layer surface mapped.
+  property bool layerMapped: false
+  // Focus switch deferred until Hyprland unmaps our exclusive layer surface.
+  property var pendingSwitch: null
 
   function normalize(address) {
     var text = String(address || "").toLowerCase()
@@ -149,6 +153,13 @@ Item {
       var name = event.name
       if (name.indexOf("monitorremoved") === 0 || name.indexOf("monitoradded") === 0) {
         root.monitorsChanged()
+      } else if (name === "openlayer") {
+        if (String(event.data) === "alttab") root.layerMapped = true
+      } else if (name === "closelayer") {
+        if (String(event.data) === "alttab") {
+          root.layerMapped = false
+          root.flushSwitch()
+        }
       } else if (name === "activewindowv2") {
         var key = root.normalize(String(event.data).split(",")[0])
         root.touch(key)
@@ -196,8 +207,9 @@ Item {
     return ipc && ipc["class"] ? String(ipc["class"]) : ""
   }
 
-  // Capture views register here so stills and aspect ratios can find them.
+  // Capture views and tiles register here so stills, retries and aspect ratios can find them.
   property var views: ({})
+  property var tileItems: ({})
 
   function snapshot() {
     var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
@@ -291,8 +303,18 @@ Item {
     return screens.length ? screens[0] : null
   }
 
+  function reconnectMissing() {
+    if (!canCapture) return
+    for (var key in tileItems) {
+      var tile = tileItems[key]
+      var view = views[key]
+      if (tile && view && !view.hasContent && tile.warm) tile.reconnect()
+    }
+  }
+
   function begin(direction, sticky) {
     stillTimer.stop()
+    clearPendingSwitch()
     var list = snapshot()
     if (list.length === 0) return false
     entries = list
@@ -305,6 +327,7 @@ Item {
       phase = "pending"
       revealTimer.restart()
     }
+    reconnectMissing()
     return true
   }
 
@@ -333,18 +356,45 @@ Item {
     selectedIndex = best
   }
 
-  function commit(index) {
-    var entry = index >= 0 && index < entries.length ? entries[index] : null
-    finish()
-    if (!entry) return
-    var active = Hyprland.activeToplevel
-    if (active && normalize(active.address) === entry.key) return
-    parkFullscreen(active)
-    Hyprland.dispatch('hl.dsp.focus({ window = "address:0x' + entry.key + '" })')
-    unparkFullscreen(entry.key)
+  function clearPendingSwitch() {
+    switchFallbackTimer.stop()
+    pendingSwitch = null
   }
 
-  function cancel() { finish() }
+  function flushSwitch() {
+    switchFallbackTimer.stop()
+    var req = pendingSwitch
+    pendingSwitch = null
+    if (!req) return
+    if (req.parkKey) parkFullscreen(req.parkKey)
+    Hyprland.dispatch('hl.dsp.focus({ window = "address:0x' + req.key + '" })')
+    unparkFullscreen(req.key)
+  }
+
+  function commit(index) {
+    var entry = index >= 0 && index < entries.length ? entries[index] : null
+    var wasExclusive = root.shown
+    var active = Hyprland.activeToplevel
+    finish()
+    if (!entry) return
+    var parkKey = ""
+    if (active && active.wayland && active.wayland.fullscreen) {
+      var activeKey = normalize(active.address)
+      if (activeKey && activeKey !== entry.key) parkKey = activeKey
+    }
+    pendingSwitch = { key: entry.key, parkKey: parkKey }
+    // Hyprland's Desktop::CFocusState::rawWindowFocus refuses window focus
+    // while an exclusive layer surface is mapped. Wait for closelayer>>alttab
+    // when the overlay took exclusive focus or is still mapped, with a short
+    // fallback in case the surface never finished mapping.
+    if (wasExclusive || layerMapped) switchFallbackTimer.restart()
+    else flushSwitch()
+  }
+
+  function cancel() {
+    clearPendingSwitch()
+    finish()
+  }
 
   function finish() {
     revealTimer.stop()
@@ -355,9 +405,8 @@ Item {
   // A game left fullscreen keeps believing it is fullscreen (client state)
   // while the compositor shows it windowed, so it doesn't drop resolution or
   // minimize; switching back restores real fullscreen.
-  function parkFullscreen(toplevel) {
-    if (!toplevel || !toplevel.wayland || !toplevel.wayland.fullscreen) return
-    var key = normalize(toplevel.address)
+  function parkFullscreen(key) {
+    if (!key) return
     var parked = parkedFullscreen
     parked[key] = true
     parkedFullscreen = parked
@@ -398,12 +447,18 @@ Item {
   }
 
   Timer {
+    id: switchFallbackTimer
+    interval: 60
+    onTriggered: root.flushSwitch()
+  }
+
+  Timer {
     id: stillTimer
     property string key: ""
     interval: 500
     onTriggered: {
-      var view = root.views[key]
-      if (view && root.phase === "closed" && root.canCapture) view.captureFrame()
+      var tile = root.tileItems[key]
+      if (tile && root.phase === "closed" && root.canCapture) tile.refreshPreview()
     }
   }
 
@@ -440,7 +495,7 @@ Item {
         var v = root.views[key]
         tiles.push({ key: key, hasContent: v.hasContent, live: v.live, source: v.sourceSize.width + "x" + v.sourceSize.height })
       }
-      return JSON.stringify({ phase: root.phase, canCapture: root.canCapture, monitors: Hyprland.monitors.values.length, mru: root.mru, views: tiles })
+      return JSON.stringify({ phase: root.phase, layerMapped: root.layerMapped, canCapture: root.canCapture, monitors: Hyprland.monitors.values.length, mru: root.mru, views: tiles })
     }
   }
 
@@ -463,7 +518,9 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "alttab"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.active ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    // Only take exclusive keyboard focus once the panel is actually shown;
+    // quick Alt+Tab taps never become an exclusive layer surface at all.
+    WlrLayershell.keyboardFocus: root.shown ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     // Until revealed the surface takes no pointer input at all.
     mask: Region { item: root.shown ? fullArea : null }
 
@@ -494,7 +551,12 @@ Item {
       }
     }
 
-    onVisibleChanged: if (visible) keys.forceActiveFocus()
+    onVisibleChanged: if (visible && root.shown) keys.forceActiveFocus()
+
+    Connections {
+      target: root
+      function onShownChanged() { if (root.shown && surface.visible) keys.forceActiveFocus() }
+    }
 
     Rectangle {
       id: panel
@@ -534,6 +596,9 @@ Item {
   component Tile: Item {
     id: tile
     property var toplevel: null
+    property string registeredKey: ""
+    property bool reconnecting: false
+    property int autoRetries: 0
     readonly property string key: toplevel ? root.normalize(toplevel.address) : ""
     readonly property int slot: key in root.slots && root.active ? root.slots[key] : -1
     readonly property var geometry: slot >= 0 ? root.layout.tiles[slot] : null
@@ -545,6 +610,60 @@ Item {
     readonly property bool warm: {
       var rank = root.mru.indexOf(key)
       return rank >= 0 && rank < root.warmWindows
+    }
+
+    function registerSelf() {
+      if (registeredKey && registeredKey !== key) {
+        if (root.views[registeredKey] === capture) delete root.views[registeredKey]
+        if (root.tileItems[registeredKey] === tile) delete root.tileItems[registeredKey]
+        registeredKey = ""
+      }
+      if (key) {
+        root.views[key] = capture
+        root.tileItems[key] = tile
+        registeredKey = key
+      }
+    }
+
+    function reconnect() {
+      if (!toplevel || !toplevel.wayland || !root.canCapture) return
+      if (!(root.active || warm)) return
+      reconnecting = true
+      reconnecting = false
+    }
+
+    function refreshPreview() {
+      if (!root.canCapture || !toplevel || !toplevel.wayland) return
+      if (capture.hasContent) capture.captureFrame()
+      else reconnect()
+    }
+
+    onKeyChanged: registerSelf()
+    Component.onCompleted: {
+      registerSelf()
+      retryTimer.restart()
+    }
+    Component.onDestruction: {
+      if (registeredKey) {
+        if (root.views[registeredKey] === capture) delete root.views[registeredKey]
+        if (root.tileItems[registeredKey] === tile) delete root.tileItems[registeredKey]
+      }
+    }
+
+    // Newly mapped windows (e.g. Electron apps like Slack) or windows resized
+    // mid-capture can fail their first screencopy frame, which makes Quickshell
+    // permanently tear down its ScreencopyContext while keeping captureSource
+    // set. Bounce captureSource after a beat (bounded so no_screen_share
+    // windows never spin) to recreate the context once the window settles.
+    Timer {
+      id: retryTimer
+      interval: 1500
+      onTriggered: {
+        if (!capture.hasContent && tile.autoRetries < 2 && root.canCapture && (root.active || tile.warm)) {
+          tile.autoRetries++
+          tile.reconnect()
+        }
+      }
     }
 
     visible: !!geometry
@@ -647,13 +766,20 @@ Item {
         anchors.centerIn: parent
         // Bound for the window's whole life: opening the panel only resumes
         // streaming, and the last frame stays as the preview when no new ones
-        // can come (another workspace, scrolled off).
-        captureSource: tile.toplevel && root.canCapture && (root.active || tile.warm) ? tile.toplevel.wayland : null
+        // can come (another workspace, scrolled off). Bounced via reconnecting
+        // if Quickshell tore down its context after a screencopy failure.
+        captureSource: !tile.reconnecting && tile.toplevel && root.canCapture && (root.active || tile.warm) ? tile.toplevel.wayland : null
         live: root.active
         paintCursor: false
         constraintSize: Qt.size(thumbBox.width, thumbBox.height)
-        Component.onCompleted: if (tile.key) root.views[tile.key] = capture
-        Component.onDestruction: if (root.views[tile.key] === capture) delete root.views[tile.key]
+        onHasContentChanged: {
+          if (hasContent) {
+            tile.autoRetries = 0
+            retryTimer.stop()
+          } else if (captureSource && !tile.reconnecting && tile.autoRetries < 2) {
+            retryTimer.restart()
+          }
+        }
       }
 
       IconImage {
